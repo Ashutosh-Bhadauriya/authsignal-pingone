@@ -40,6 +40,8 @@ The DaVinci path works end to end against a real Authsignal tenant: a DaVinci fl
 
 The demo app (widget, Authsignal, back to the app, dashboard) works end to end against the same real tenant with email OTP, and with the stand-in Authsignal in `test/mock-authsignal.mjs`.
 
+The MFA flow works end to end through the demo app with a real PingOne directory user: the user registers in PingOne, PingOne checks the password, Authsignal enrolls and verifies the second factor with the PingOne user ID as `login_hint`, and the app receives a signed result that names that user.
+
 The PingOne authentication policy path has not been run yet. The steps below come from Ping's documentation and still need a live test.
 
 ## Quick start
@@ -89,7 +91,7 @@ The server reports MFA only when the flow completes at least one enrollment or v
 
 | File | What it does |
 |---|---|
-| `pingone-signon-authsignal-mfa.template.json` | Ping's sign-on template (PingOne password, registration, recovery) with an Authsignal step after the password check. This is the MFA setup. It needs PingOne SSO users in the environment. |
+| `pingone-signon-authsignal-mfa.template.json` | Ping's sign-on template (PingOne password, registration, recovery) with an Authsignal step after the password check. This is the MFA setup. It needs PingOne SSO users in the environment. Its success response carries `p1UserId` and `authMethod: "mfa"`. The demo app can use it too. |
 | `authsignal-passwordless.template.json` | Asks for a username, hands the user to Authsignal, and ends with a success response that carries the `username`. Authsignal is the only factor, so anyone who enters a new username can enrol it. Use it for demos and for environments without a user directory. The demo app below uses it. |
 
 The two `build_*.py` scripts regenerate the files from DaVinci exports. After importing a flow, right-click the Authsignal node and choose Change Linked Connector, because DaVinci points imported nodes at the first connection of the same type it finds, which may not be the one you configured.
@@ -129,10 +131,10 @@ A DaVinci Application has OIDC endpoints of its own (`.../davinci/policy/<policy
 ### Set up
 
 1. In DaVinci go to Applications, add an application and open it. Copy the Company ID and API Key from the General tab.
-2. On the Flow Policy tab add a policy, pick the passwordless flow at Latest Version, and give it a weight of 100. Copy the Policy ID.
+2. On the Flow Policy tab add a policy, pick the passwordless flow at Latest Version, and give it a weight of 100. Copy the Policy ID. To demo MFA instead, pick the PingOne sign-on flow; the rest of the steps are the same.
 3. Open the "OIDC & OAuth IdP" connection that points at this server and set Application Return To URL to `{APP_BASE_URL}/`. DaVinci sends the browser there with a `continueToken` after Authsignal. The setting belongs to the connection, so flows that use the same connection on a DaVinci-hosted page will also return to the app; use a separate connection for those.
 4. In the flow, open the final Send Success JSON Response node and turn on Signed Response. Set Validity to a short time such as `120000` (two minutes).
-5. In the flow's Input Schema add a required String parameter named `nonce`. Leave Return Request Parameters on in the success node so the nonce comes back in the signed response.
+5. In the flow's Input Schema add a String parameter named `nonce`. Leave it optional if you also run the flow from DaVinci's Try Flow button, which sends no parameters; the server refuses a result without a matching nonce either way. Leave Return Request Parameters on in the success node so the nonce comes back in the signed response.
 6. Save and deploy the flow, then put the values from steps 1 and 2 into the `DAVINCI_*` variables in `.env`.
 
 ### What the server trusts
@@ -145,7 +147,7 @@ The widget hands the flow's result to JavaScript in the page, so the page could 
 - `parameters.nonce` equals the nonce in this browser's signed cookie
 - the interaction has not been used for a session before
 
-The username comes from the signed `additionalProperties.username`. It is the value the flow sent to Authsignal as `login_hint`, so it is also the Authsignal user ID. The dashboard shows it with the authenticators the user has in Authsignal, and Manage Authenticators opens the Authsignal settings page for that user.
+The user comes from the signed `additionalProperties`: `username` from the passwordless flow, `p1UserId` from the PingOne sign-on flow. Either is the value the flow sent to Authsignal as `login_hint`, so it is also the Authsignal user ID. When the flow also returns `authMethod: "mfa"`, the dashboard shows the session as a PingOne password plus an Authsignal second factor. The dashboard shows it with the authenticators the user has in Authsignal, and Manage Authenticators opens the Authsignal settings page for that user.
 
 Two details that cost time: the widget must run with `includeHttpCredentials: false`, because DaVinci answers its calls with `Access-Control-Allow-Origin: *` and browsers refuse that for requests carrying cookies. And the sign-in page needs a looser Content Security Policy than the rest of the app (Ping's asset host, inline script and `eval` for the flow's Custom HTML nodes); the server applies it to that page only.
 

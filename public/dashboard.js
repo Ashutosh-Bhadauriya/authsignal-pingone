@@ -52,6 +52,13 @@
         document.querySelectorAll("[data-davinci]").forEach(function (el) { el.style.display = ""; });
         badge.textContent = "Verified by Authsignal";
         badge.className = "badge badge-success";
+        if (data.mfaVerified) {
+          // PingOne checked the password first; Authsignal was the second factor.
+          document.getElementById("user-id-label").textContent = "PingOne user ID";
+          document.getElementById("dv-through").textContent = "PingOne password (DaVinci flow policy)";
+          document.getElementById("dv-verified").textContent = "Authsignal MFA (second factor)";
+          badge.textContent = "MFA verified by Authsignal";
+        }
       } else if (data.mfaVerified) {
         badge.textContent = "MFA Verified";
         badge.className = "badge badge-success";
