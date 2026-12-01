@@ -42,7 +42,7 @@ The demo app (widget, Authsignal, back to the app, dashboard) works end to end a
 
 The MFA flow works end to end through the demo app with a real PingOne directory user: the user registers in PingOne, PingOne checks the password, Authsignal enrolls and verifies the second factor with the PingOne user ID as `login_hint`, and the app receives a signed result that names that user.
 
-The PingOne authentication policy path has not been run yet. The steps below come from Ping's documentation and still need a live test.
+The PingOne authentication policy path works end to end with the React app in `spa/`: the app redirects to PingOne's sign-in page, PingOne checks the password, its sign-on policy sends the user to this server as an external identity provider, Authsignal enrolls and verifies by email OTP, and PingOne returns the user to the app with tokens for the PingOne user who signed in.
 
 ## Quick start
 
@@ -151,16 +151,42 @@ The user comes from the signed `additionalProperties`: `username` from the passw
 
 Two details that cost time: the widget must run with `includeHttpCredentials: false`, because DaVinci answers its calls with `Access-Control-Allow-Origin: *` and browsers refuse that for requests carrying cookies. And the sign-in page needs a looser Content Security Policy than the rest of the app (Ping's asset host, inline script and `eval` for the flow's Custom HTML nodes); the server applies it to that page only.
 
-## PingOne authentication policy setup (not yet tested)
+## PingOne authentication policy setup
+
+This is the setup without DaVinci: PingOne's own sign-on policy runs Authsignal as a step after the password.
 
 1. Go to Integrations > External IdPs and add an OpenID Connect provider.
-2. Enter the client ID and secret, then paste `{APP_BASE_URL}/.well-known/openid-configuration` as the Discovery Document URI and choose Use Discovery Document.
-3. Set Token Endpoint Authentication Method to Client Secret Basic and Requested Scopes to `openid`. PKCE can stay on; the server supports S256.
-4. Copy the Callback URL PingOne shows into `OIDC_PROVIDER_REDIRECT_URIS` and restart the server.
-5. Go to Authentication > Authentication and edit the policy. After the Login step, add a step of type External identity provider and pick the new provider.
-6. Turn on "Pass user context to provider" so PingOne sends the username as `login_hint`.
+2. Enter the client ID and secret from `OIDC_PROVIDER_CLIENT_ID` and `OIDC_PROVIDER_CLIENT_SECRET`.
+3. Fill in Issuer, JWKS, Authorization, Token and User Information endpoints from `{APP_BASE_URL}/.well-known/openid-configuration`. The Use Discovery Document button did not fill them in our test, so enter them by hand.
+4. Set Token Endpoint Authentication Method to Client Secret Basic and Requested Scopes to `openid`, and enable PKCE. Leave the attribute mapping at its default (Username from `providerAttributes.sub`).
+5. Copy the Callback URL PingOne shows (`https://auth.pingone.com/<envId>/rp/callback/openid_connect`) into `OIDC_PROVIDER_REDIRECT_URIS` and restart the server.
+6. Go to Authentication > Authentication and add a policy. Make the first step Login and the second step External Identity Provider, and pick the new provider. With nothing selected under Required When, the step runs on every sign-in.
+7. Turn on "Pass user context to provider" so PingOne sends the user as `login_hint`.
+8. Assign the policy to an application on its Policies tab.
 
-Two things to confirm on the first live run: what PingOne puts in `login_hint` for a user who is not yet linked, and that PingOne links the returned `sub` to the user who signed in.
+What the first live run showed:
+
+- PingOne sends the PingOne username as `login_hint` for a user who is not yet linked, so the username becomes the Authsignal user ID. The DaVinci sign-on flow in `davinci/` sends the PingOne user ID instead. Pick one for both paths, or the same person ends up as two Authsignal users, and Authsignal refuses to enroll an email that the other one already holds ("Account already exists").
+- PingOne links the returned `sub` to the user who passed the Login step. The application receives tokens for that PingOne user; its ID token has the PingOne user ID as `sub`.
+- The application's ID token carried no `acr`, `amr` or `auth_time` claim in our test, so an application cannot read from the token alone that the Authsignal step ran. It relies on the policy assigned to it in PingOne.
+
+### React demo app
+
+`spa/` is a single-page React app that signs in with PingOne through the authorization code flow with PKCE (`oidc-client-ts`). It contains no Authsignal code: the Authsignal step is part of the PingOne policy.
+
+1. In PingOne go to Applications > Applications and add a Single-Page application.
+2. On the Configuration tab set the Redirect URI to `http://localhost:5173/callback` and the Signoff URL to `http://localhost:5173/`. Leave Response Type at Code, Grant Type at Authorization Code and PKCE Enforcement at S256_REQUIRED.
+3. On the Resources tab add the `profile` and `email` scopes. On the Policies tab add the policy from the steps above. Enable the application.
+4. Copy `spa/.env.example` to `spa/.env` and fill in the environment ID and the application's client ID.
+5. Run it:
+
+```bash
+cd spa
+npm install
+npm run dev
+```
+
+Open `http://localhost:5173` and choose Sign in.
 
 ## Endpoints
 

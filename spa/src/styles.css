@@ -1,0 +1,151 @@
+:root {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  color: #1a1a2e;
+  background: #f8f9fb;
+}
+
+body {
+  margin: 0;
+}
+
+.page {
+  max-width: 560px;
+  margin: 0 auto;
+  padding: 96px 20px 48px;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  margin-bottom: 28px;
+}
+
+.pill {
+  padding: 8px 16px;
+  border-radius: 8px;
+  color: #fff;
+  font-weight: 700;
+  font-size: 18px;
+}
+
+.pill-ping {
+  background: #b3282d;
+}
+
+.pill-authsignal {
+  background: #3b4fe0;
+}
+
+.plus {
+  color: #6b7280;
+  font-size: 20px;
+}
+
+.card {
+  background: #fff;
+  border: 1px solid #e5e7eb;
+  border-radius: 12px;
+  padding: 32px;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.04);
+}
+
+.center {
+  text-align: center;
+}
+
+.card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 16px;
+}
+
+h1 {
+  font-size: 22px;
+  margin: 0 0 8px;
+}
+
+.card-head h1 {
+  margin: 0;
+}
+
+.small {
+  margin: 4px 0 0;
+  font-size: 14px;
+}
+
+.muted {
+  color: #6b7280;
+  line-height: 1.5;
+}
+
+.error {
+  color: #b3282d;
+  font-size: 14px;
+}
+
+button {
+  font: inherit;
+  font-weight: 600;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.primary {
+  width: 100%;
+  margin-top: 16px;
+  padding: 12px;
+  border: none;
+  background: #3b4fe0;
+  color: #fff;
+}
+
+.secondary {
+  padding: 8px 14px;
+  border: 1px solid #d1d5db;
+  background: #fff;
+  color: #1a1a2e;
+}
+
+.rows {
+  margin: 0;
+}
+
+.row {
+  display: flex;
+  gap: 16px;
+  padding: 10px 0;
+  border-top: 1px solid #f0f1f3;
+}
+
+dt {
+  flex: 0 0 150px;
+  color: #6b7280;
+}
+
+dd {
+  margin: 0;
+  word-break: break-all;
+}
+
+details {
+  margin-top: 16px;
+  color: #6b7280;
+  font-size: 14px;
+}
+
+pre {
+  background: #f8f9fb;
+  border-radius: 8px;
+  padding: 12px;
+  overflow-x: auto;
+  color: #1a1a2e;
+  font-size: 12px;
+}
