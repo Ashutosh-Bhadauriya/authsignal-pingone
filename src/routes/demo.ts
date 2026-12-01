@@ -212,7 +212,15 @@ router.post("/davinci/complete", async (req: Request, res: Response) => {
     const parameters = (claims.parameters ?? {}) as Record<string, unknown>;
     const properties = (claims.additionalProperties ?? {}) as Record<string, unknown>;
     const nonce = typeof parameters.nonce === "string" ? parameters.nonce : "";
-    const username = typeof properties.username === "string" ? properties.username : "";
+    // The passwordless flow returns "username". The PingOne sign-on flow returns
+    // "p1UserId" and marks the Authsignal step as a second factor.
+    const username =
+      typeof properties.username === "string"
+        ? properties.username
+        : typeof properties.p1UserId === "string"
+          ? properties.p1UserId
+          : "";
+    const afterPassword = properties.authMethod === "mfa";
     const interactionId = typeof claims.interactionId === "string" ? claims.interactionId : "";
 
     // A signed flow response from this environment and, when pinned, this flow.
@@ -232,8 +240,8 @@ router.post("/davinci/complete", async (req: Request, res: Response) => {
       res.status(403).json({ error: "Sign-in result was already used" });
       return;
     }
-    // "username" is the value the flow sent to Authsignal as login_hint, so it
-    // is also the Authsignal user ID.
+    // This is the value the flow sent to Authsignal as login_hint, so it is
+    // also the Authsignal user ID.
     if (!SAFE_USERNAME_RE.test(username)) {
       res.status(403).json({ error: "Sign-in result has no username" });
       return;
@@ -250,7 +258,7 @@ router.post("/davinci/complete", async (req: Request, res: Response) => {
       userId: username,
       pingOneUserId: username,
       provider: "davinci",
-      mfaVerified: false,
+      mfaVerified: afterPassword,
       authenticatedAt: Date.now(),
       expiresAt: Date.now() + config.app.sessionMaxAge * 1000,
     });
