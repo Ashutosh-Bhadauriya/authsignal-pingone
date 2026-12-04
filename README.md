@@ -4,6 +4,8 @@ This server adds Authsignal MFA to PingOne and PingOne DaVinci. It is a small Op
 
 PingOne stays the identity provider. The customer's application does not change and never talks to Authsignal.
 
+The same step is also available over SAML. There PingOne signs the request that names the user, which closes a gap the OpenID Connect path has. See [PingOne SAML setup](#pingone-saml-setup-signed-requests).
+
 ## How it works
 
 ```mermaid
@@ -41,6 +43,8 @@ The DaVinci path works end to end against a real Authsignal tenant: a DaVinci fl
 The demo app (widget, Authsignal, back to the app, dashboard) works end to end against the same real tenant with email OTP, and with the stand-in Authsignal in `test/mock-authsignal.mjs`.
 
 The MFA flow works end to end through the demo app with a real PingOne directory user: the user registers in PingOne, PingOne checks the password, Authsignal enrolls and verifies the second factor with the PingOne user ID as `login_hint`, and the app receives a signed result that names that user.
+
+The SAML path works end to end against the same PingOne environment and Authsignal tenant: PingOne checks the password, sends a signed request that names the user, Authsignal verifies by email OTP, and PingOne accepts the signed response and completes the policy. That run started from a hand-built authorize URL for the React app's client, not from the app's own Sign in button.
 
 The PingOne authentication policy path works end to end with the React app in `spa/`: the app redirects to PingOne's sign-in page, PingOne checks the password, its sign-on policy sends the user to this server as an external identity provider, Authsignal enrolls and verifies by email OTP, and PingOne returns the user to the app with tokens for the PingOne user who signed in.
 
@@ -188,6 +192,67 @@ npm run dev
 
 Open `http://localhost:5173` and choose Sign in.
 
+## PingOne SAML setup (signed requests)
+
+On the OpenID Connect path the user arrives in `login_hint`, and nothing signs that value. Anyone who knows the client ID and PingOne's callback URL can open `/oidc-provider/authorize` with another person's username. If that person has no authenticator yet, the flow offers enrolment and the attacker enrols their own. PKCE does not help: it protects the code exchange, not who starts the request.
+
+Over SAML the user is the `Subject` of an `AuthnRequest` that PingOne signs with its own key. The server checks that signature against PingOne's certificate before it starts a flow, so it only ever challenges or enrols a user that PingOne sent.
+
+```mermaid
+sequenceDiagram
+    participant B as Browser
+    participant P as PingOne
+    participant S as This server
+    participant A as Authsignal
+
+    B->>P: Sign in (username + password)
+    P-->>B: 302 /saml/sso?SAMLRequest=...&SigAlg=...&Signature=...
+    B->>S: GET /saml/sso
+    Note over S: Verify PingOne's signature, issuer,<br/>destination, age and single use
+    S->>A: POST /v1/flows (user = Subject of the request)
+    A-->>S: challengeUrl
+    S-->>B: 302 challengeUrl
+    B->>A: User enrolls or verifies in the hosted UI
+    A-->>B: 302 /saml/callback?state=...&challenge_token=...
+    B->>S: GET /saml/callback
+    S->>A: POST /v1/flows/verify (single use)
+    S-->>B: Page that posts a signed SAMLResponse
+    B->>P: POST ACS (SAMLResponse, RelayState)
+```
+
+### Set up
+
+1. Create the server's signing key and certificate: `npm run saml:cert`. This writes `.saml-idp-key.pem` and `.saml-idp-cert.pem`, both gitignored.
+2. In PingOne go to Integrations > External IdPs, add a provider and choose SAML.
+3. On the Configure PingOne Connection step, pick a Signing Certificate, leave the algorithm at RSA_SHA256 and tick Enable Signed Authentication Request. If the list only offers None, the environment has no valid signing key: add one under Settings > Certificates & Key Pairs with usage Signing.
+4. Copy the PingOne (SP) Entity ID and the ACS Endpoint from that step into `SAML_SP_ENTITY_ID` and `SAML_SP_ACS_URL`.
+5. On the Configure IDP Connection step choose Import from URL and enter `{APP_BASE_URL}/saml/metadata`. PingOne fills in the SSO endpoint, the entity ID and the verification certificate. Leave SSO Binding at HTTP Redirect.
+6. Leave the attribute mapping at its default (Username from `samlAssertion.subject`) and save.
+7. Save PingOne's signing certificate as `.saml-sp-cert.pem` and point `SAML_SP_SIGNING_CERT_PATH` at it. It is the signing certificate in `https://auth.pingone.com/<envId>/saml20/sp/metadata/<provider ID>`, or the Download Signing Certificate button in step 3. Restart the server.
+8. Go to Authentication > Authentication and add a policy: first step Login, second step External Identity Provider with the new provider. Turn on "Pass user context to provider".
+9. Assign the policy to an application on its Policies tab. An application can hold several policies; `acr_values=<policy name>` on the authorize request picks one, and PingOne refuses a policy that is not assigned to the application.
+
+### What the server checks before it starts a flow
+
+- The request is signed by the configured service provider certificate. A certificate that arrives inside the request is never used. SHA-1 signatures are refused.
+- The issuer is the configured service provider, the destination is this server, and the response address is the registered ACS URL.
+- The request is at most five minutes old and its ID has not been used before.
+- The request names a user. A signed request with no `Subject` is refused, because this server only performs a second factor.
+
+A request that fails any of these gets a plain 400 and nothing is sent to PingOne. Once a request has passed, a failure later in the sign-in goes back to PingOne as a signed error response with no assertion.
+
+### What the first live run showed
+
+- PingOne sends the request on the HTTP-Redirect binding, signed with RSA-SHA256 in the query string (`SigAlg` and `Signature`), not inside the XML.
+- With "Pass user context to provider" on, the request carries the PingOne username as `Subject/NameID` with no format, plus `Destination` and `AssertionConsumerServiceURL`.
+- The same request with another username, sent unsigned, with a random signature, or signed with a different key, is refused with a 400.
+- PingOne accepted the signed response. Its audit log shows the SAML identity linked to the user who passed the Login step (Account Linked), a session created, and the flow completed with the policy. The application then received its redirect from PingOne as usual.
+- The very first attempt ended differently: after the Authsignal step PingOne deleted the session and asked for the password again. The server did not log outcomes at that point, so the cause is not known. The next attempt, with the same configuration, completed.
+
+### One condition on the guarantee
+
+The signature proves that PingOne sent this user. It proves the user passed the password step only if the provider is used as a step after Login. PingOne's documentation says a `login_hint` on the authorize request is copied into the SAML request's subject when a provider is reached from the sign-on page, and we have not tested that case. So do not also offer this provider as a button on the login step or through identifier-first discovery.
+
 ## Endpoints
 
 | Path | Purpose |
@@ -201,6 +266,14 @@ Open `http://localhost:5173` and choose Sign in.
 
 The ID token carries `sub`, `nonce`, `auth_time`, `amr` and `authsignal_verification_methods`. If the request included `acr_values`, the first value is echoed back as `acr`.
 
+| Path | Purpose |
+|---|---|
+| `GET /saml/metadata` | Identity provider metadata: entity ID, SSO endpoint and signing certificate |
+| `GET /saml/sso`, `POST /saml/sso` | Receives the signed `AuthnRequest` (HTTP-Redirect or HTTP-POST binding) and starts the Authsignal Flow |
+| `GET /saml/callback` | Return URL for the Authsignal hosted UI. Posts the signed `SAMLResponse` to the ACS URL. |
+
+The assertion carries the user as `NameID`, the request ID as `InResponseTo`, the service provider as the audience, a five-minute lifetime and an `authsignal_verification_methods` attribute. The assertion and the response are both signed with RSA-SHA256.
+
 ## Configuration
 
 | Variable | Notes |
@@ -212,6 +285,10 @@ The ID token carries `sub`, `nonce`, `auth_time`, `amr` and `authsignal_verifica
 | `OIDC_PROVIDER_CLIENT_ID`, `OIDC_PROVIDER_CLIENT_SECRET` | Credentials PingOne uses at the token endpoint. The secret must be at least 32 bytes. |
 | `OIDC_PROVIDER_REDIRECT_URIS` | Comma-separated callback URLs, matched exactly |
 | `OIDC_PROVIDER_SIGNING_KEY_JWK` | Private RSA JWK for signing ID tokens. Required in production. |
+| `SAML_IDP_CERT_PATH`, `SAML_IDP_PRIVATE_KEY_PATH` | This server's SAML signing certificate and key. Default to the files `npm run saml:cert` creates. `SAML_IDP_CERT` and `SAML_IDP_PRIVATE_KEY` take the PEM inline instead. |
+| `SAML_SP_ENTITY_ID`, `SAML_SP_ACS_URL` | PingOne's entity ID and ACS endpoint, from the External IdP |
+| `SAML_SP_SIGNING_CERT_PATH` | Certificate PingOne signs requests with. `SAML_SP_SIGNING_CERT` takes the PEM inline. |
+| `SAML_LOG_REQUESTS` | `true` logs each `AuthnRequest` and response. For development: the log names the user. |
 | `TRUST_PROXY` | Set to `1` behind a tunnel or load balancer |
 | `DAVINCI_ENVIRONMENT_ID`, `DAVINCI_API_KEY`, `DAVINCI_POLICY_ID` | DaVinci application the demo app signs in through. The demo app uses the widget when all three are set. |
 | `DAVINCI_FLOW_ID` | Optional. Only accept signed responses from this flow. |
@@ -224,9 +301,12 @@ In development the signing key is generated once and kept in `.oidc-signing-key.
 ```bash
 npm run typecheck
 npm run test:e2e
+npm run test:saml
 ```
 
 `test:e2e` starts the server against a mock Authsignal API and runs the whole code flow, including the rejection cases: wrong client, unregistered redirect URI, bad PKCE verifier, replayed code, replayed callback, and a flow that finishes without a verification step.
+
+`test:saml` does the same for the SAML path with throwaway keys. It covers both bindings and the rejection cases: unsigned request, wrong key, user or RelayState changed after signing, SHA-1, no user, wrong issuer, wrong destination, wrong response address, stale request, replayed request, a DTD, signature wrapping, a failed challenge, a challenge completed by another user, and a callback from another browser.
 
 To exercise the DaVinci wiring without a tenant, an authenticator or a one-time code, run the stand-in Authsignal, which approves every challenge, and point the server at it. Never do this on a deployed server.
 
@@ -247,7 +327,9 @@ Redirect URIs are matched exactly against the configured list, and the server ne
 
 Each sign-in is bound to the browser that started it with a signed, HTTP-only cookie that lasts 30 minutes. A callback that arrives without that cookie, from another browser or after it has expired, sends the relying party an `access_denied` error and never a code.
 
-Sessions, codes and access tokens are held in memory. Running more than one instance needs a shared store such as Redis.
+On the OpenID Connect path the user in `login_hint` is not authenticated by anything, so a request for a user with no authenticator can be started by anyone. Use the SAML path where that matters, or do not let the Authsignal flow enrol on this path.
+
+Sessions, codes, access tokens and used SAML request IDs are held in memory. Running more than one instance needs a shared store such as Redis.
 
 ## Legacy demo app
 

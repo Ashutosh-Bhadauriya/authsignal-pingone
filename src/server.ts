@@ -15,6 +15,7 @@ import {
 import oidcBridgeRouter from "./routes/oidc-bridge.js";
 import demoRouter from "./routes/demo.js";
 import oidcProviderRouter, { discoveryHandler } from "./routes/oidc-provider.js";
+import samlIdpRouter from "./routes/saml-idp.js";
 import { initSigningKeys } from "./services/signing-keys.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -27,6 +28,8 @@ app.disable("x-powered-by");
 // ─── Global Middleware ──────────────────────────────────────────────────────
 
 app.use(securityHeaders);
+// SAML requests arrive as one large form field, so they get their own limit.
+app.use("/saml", express.urlencoded({ extended: false, limit: "100kb", parameterLimit: 10 }));
 app.use(express.json({ limit: "10kb" }));
 app.use(express.urlencoded({ extended: false, limit: "10kb", parameterLimit: 20 }));
 app.use(cookieParser(config.app.sessionSecret));
@@ -50,6 +53,10 @@ app.use("/oidc", authRateLimit, oidcBridgeRouter);
 
 app.get("/.well-known/openid-configuration", providerRateLimit, discoveryHandler);
 app.use("/oidc-provider", providerRateLimit, oidcProviderRouter);
+
+// ─── SAML Identity Provider (signed requests from PingOne) ──────────────────
+
+app.use("/saml", providerRateLimit, samlIdpRouter);
 
 // ─── Demo Application ───────────────────────────────────────────────────────
 
