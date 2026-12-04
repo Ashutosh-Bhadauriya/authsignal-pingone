@@ -5,3 +5,4 @@ dist/
 .oidc-signing-key.json
 demo/
 davinci/exports/
+.saml-*.pem

@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
 import "dotenv/config";
 
 const required = (name: string): string => {
@@ -154,6 +155,53 @@ function getOidcProviderConfig() {
   };
 }
 
+// ─── SAML identity provider (bridge answers signed requests from PingOne) ──
+
+/** Reads a PEM from an environment variable, or from a file when the variable holds a path. */
+function readPem(valueName: string, pathName: string, defaultPath?: string): string | undefined {
+  const inline = process.env[valueName];
+  if (inline) return inline.replace(/\\n/g, "\n");
+
+  const path = process.env[pathName] ?? defaultPath;
+  if (path && existsSync(path)) return readFileSync(path, "utf8");
+  if (process.env[pathName]) throw new Error(`${pathName} points to a file that does not exist`);
+  return undefined;
+}
+
+function getSamlConfig(baseUrl: string) {
+  // Our own signing key and certificate. In development these default to the
+  // files created by `npm run saml:cert`.
+  const certificate = readPem("SAML_IDP_CERT", "SAML_IDP_CERT_PATH", ".saml-idp-cert.pem");
+  const privateKey = readPem("SAML_IDP_PRIVATE_KEY", "SAML_IDP_PRIVATE_KEY_PATH", ".saml-idp-key.pem");
+
+  // The service provider (PingOne) we answer, and the certificate it signs requests with.
+  const spEntityId = process.env["SAML_SP_ENTITY_ID"];
+  const spAcsUrl = process.env["SAML_SP_ACS_URL"];
+  const spCertificate = readPem("SAML_SP_SIGNING_CERT", "SAML_SP_SIGNING_CERT_PATH");
+
+  if (spAcsUrl && new URL(spAcsUrl).protocol !== "https:") {
+    throw new Error("SAML_SP_ACS_URL must use https");
+  }
+
+  return {
+    // Metadata can be served as soon as we have a certificate.
+    metadataEnabled: Boolean(certificate),
+    // Sign-on needs both sides configured.
+    enabled: Boolean(certificate && privateKey && spEntityId && spAcsUrl && spCertificate),
+    entityId: `${baseUrl}/saml/metadata`,
+    ssoUrl: `${baseUrl}/saml/sso`,
+    certificate,
+    privateKey,
+    spEntityId,
+    spAcsUrl,
+    spCertificate,
+    // Code of the Authsignal action (type FLOW) that runs the MFA step.
+    flowActionCode: optional("AUTHSIGNAL_FLOW_ACTION_CODE", "pingone-mfa"),
+    // Development aid: log every AuthnRequest as it arrives. It names the user, so leave it off otherwise.
+    logRequests: parseBoolean("SAML_LOG_REQUESTS", false),
+  };
+}
+
 // ─── DaVinci application (demo app embeds the DaVinci widget) ──────────────
 
 function getDavinciConfig(authBaseUrl: string) {
@@ -239,4 +287,7 @@ export const config = {
 
   // ─── OIDC Provider ──────────────────────────────────────────────────────
   oidcProvider: getOidcProviderConfig(),
+
+  // ─── SAML Identity Provider ─────────────────────────────────────────────
+  saml: getSamlConfig(appBaseUrl),
 } as const;
