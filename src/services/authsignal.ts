@@ -180,18 +180,19 @@ export class AuthsignalApiError extends Error {
   }
 }
 
-async function flowsRequest<T>(
+async function apiRequest<T>(
   operation: string,
+  method: "GET" | "POST",
   path: string,
-  body: unknown
+  body?: unknown
 ): Promise<T> {
   const response = await fetch(`${config.authsignal.apiUrl}${path}`, {
-    method: "POST",
+    method,
     headers: {
-      "Content-Type": "application/json",
+      ...(body === undefined ? {} : { "Content-Type": "application/json" }),
       Authorization: basicAuthHeader(),
     },
-    body: JSON.stringify(body),
+    body: body === undefined ? undefined : JSON.stringify(body),
     signal: AbortSignal.timeout(FLOWS_TIMEOUT_MS),
   });
 
@@ -201,6 +202,9 @@ async function flowsRequest<T>(
 
   return response.json() as Promise<T>;
 }
+
+const flowsRequest = <T>(operation: string, path: string, body: unknown): Promise<T> =>
+  apiRequest<T>(operation, "POST", path, body);
 
 export async function startFlow(params: {
   actionCode: string;
@@ -230,4 +234,40 @@ export async function verifyFlow(params: {
     actionCode: params.actionCode,
     challengeToken: params.challengeToken,
   });
+}
+
+// ─── Authenticators ─────────────────────────────────────────────────────────
+// Used before a flow starts, to enrol a contact the customer's directory holds.
+
+export interface UserAuthenticator {
+  userAuthenticatorId?: string;
+  verificationMethod?: string;
+}
+
+export async function listAuthenticators(userId: string): Promise<UserAuthenticator[]> {
+  try {
+    const result = await apiRequest<unknown>(
+      "list authenticators",
+      "GET",
+      `/users/${encodeURIComponent(userId)}/authenticators`
+    );
+    return Array.isArray(result) ? (result as UserAuthenticator[]) : [];
+  } catch (error) {
+    // A user Authsignal has not seen yet has no authenticators.
+    if (error instanceof AuthsignalApiError && error.status === 404) return [];
+    throw error;
+  }
+}
+
+/** Enrols a contact as already verified: no code is sent to it at this point. */
+export async function enrolVerifiedContact(
+  userId: string,
+  contact: { verificationMethod: "EMAIL_OTP"; email: string } | { verificationMethod: "SMS"; phoneNumber: string }
+): Promise<void> {
+  await apiRequest<unknown>(
+    "enrol authenticator",
+    "POST",
+    `/users/${encodeURIComponent(userId)}/authenticators`,
+    contact
+  );
 }
