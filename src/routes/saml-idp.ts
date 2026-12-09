@@ -12,17 +12,20 @@
  *
  * 1. PingOne  → GET|POST /saml/sso        (signed AuthnRequest, Subject = user)
  * 2. Bridge   → checks the signature, issuer, destination, age and replay
- * 3. Bridge   → POST Authsignal /v1/flows            (start the flow for that user)
- * 4. Browser  → Authsignal hosted UI                 (user completes the flow)
- * 5. Browser  → GET  /saml/callback?state=...&challenge_token=...
- * 6. Bridge   → POST Authsignal /v1/flows/verify     (single-use, server-side)
- * 7. Browser  → POST PingOne ACS                     (signed SAML Response)
+ * 3. Bridge   → PingOne users API (optional)         (first-time user: enrol the
+ *                                                     email / mobile PingOne holds)
+ * 4. Bridge   → POST Authsignal /v1/flows            (start the flow for that user)
+ * 5. Browser  → Authsignal hosted UI                 (user completes the flow)
+ * 6. Browser  → GET  /saml/callback?state=...&challenge_token=...
+ * 7. Bridge   → POST Authsignal /v1/flows/verify     (single-use, server-side)
+ * 8. Browser  → POST PingOne ACS                     (signed SAML Response)
  */
 
 import { randomBytes } from "node:crypto";
 import { Router, type Request, type Response } from "express";
 import { config } from "../config.js";
 import { AuthsignalApiError, startFlow, verifyFlow } from "../services/authsignal.js";
+import { enrolFromDirectory } from "../services/directory-enrolment.js";
 import {
   STATUS_AUTHN_FAILED,
   SamlRequestError,
@@ -260,6 +263,29 @@ function handleSso(binding: SamlBinding) {
       authnContextClassRef: request.requestedAuthnContext,
       createdAt: Date.now(),
     };
+
+    // The request is signed and unused, so PingOne vouches for this user. A
+    // first-time user gets the contact PingOne holds enrolled before the flow
+    // starts, so the flow only has to verify and the user never picks where
+    // codes go. If that cannot be done the sign-in stops here, rather than
+    // falling through to a flow that might let the user enrol their own.
+    if (config.directoryLookup.enabled) {
+      try {
+        const enrolment = await enrolFromDirectory(session.userId);
+        if (enrolment.outcome === "not_enrolled") {
+          console.warn(`SAML request ${session.requestId}: nothing enrolled from PingOne (${enrolment.reason})`);
+          sendError(res, session, "no verification method is set up for this user");
+          return;
+        }
+        if (enrolment.outcome === "enrolled") {
+          console.log(`SAML request ${session.requestId}: enrolled ${enrolment.methods.join(", ")} from PingOne`);
+        }
+      } catch (error) {
+        console.error("SAML directory enrolment error:", (error as Error).message);
+        sendError(res, session, "the verification step could not be prepared");
+        return;
+      }
+    }
 
     try {
       const transactionId = generateState();

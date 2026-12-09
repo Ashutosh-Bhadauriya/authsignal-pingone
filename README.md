@@ -249,6 +249,28 @@ A request that fails any of these gets a plain 400 and nothing is sent to PingOn
 - PingOne accepted the signed response. Its audit log shows the SAML identity linked to the user who passed the Login step (Account Linked), a session created, and the flow completed with the policy. The application then received its redirect from PingOne as usual.
 - The very first attempt ended differently: after the Authsignal step PingOne deleted the session and asked for the password again. The server did not log outcomes at that point, so the cause is not known. The next attempt, with the same configuration, completed.
 
+### First-time users: enrol the contact PingOne holds
+
+Without this, a user who has no authenticator yet needs an Enrollment step in the flow, and that step lets them type any email or phone number. To send codes only to the contact PingOne holds, set `PINGONE_LOOKUP_CLIENT_ID` and `PINGONE_LOOKUP_CLIENT_SECRET`. The server then does this after it has checked the signed request and before it starts the flow:
+
+1. It asks Authsignal for the user's authenticators. A user who has any goes straight to the flow, with no call to PingOne.
+2. For a user with none, it reads the user from PingOne (`GET /environments/{envId}/users?filter=username eq "…"`) with a worker application's client credentials.
+3. It enrols the email, the mobile number, or both (`PINGONE_LOOKUP_ENROL`) in Authsignal as already verified. No code is sent at this point.
+4. It starts the flow. The flow needs only a Verification step, and the code goes to the contact from PingOne.
+
+If PingOne has no such user, the user is disabled, there is no usable contact, or PingOne cannot be reached, the sign-in ends with a signed error response and no flow is started. It does not fall through to a flow that could let the user enrol a contact of their own.
+
+Set up:
+
+- In PingOne add a Worker application with the Client Credentials grant and Client Secret Basic, and give it the Identity Data Read Only role on the environment that holds the users.
+- The Authsignal flow is Start > Verification > Complete. Leave out the Enrollment step.
+- Mobile numbers are enrolled only if they reduce to E.164 (`+14155550100`; PingOne's `+1.4155550100` is accepted).
+- `PINGONE_LOOKUP_REQUIRE_VERIFIED_EMAIL=true` enrols an email only when PingOne reports `emailVerified: true`. PingOne sets that flag only after its own email verification, so users created by an administrator or an import usually do not have it.
+
+Tested live with a PingOne user who had no authenticator: the React app sent the user to PingOne, PingOne checked the password and sent the signed request, the server read the user's email from PingOne and enrolled it about three seconds later, the hosted page opened on the email code with no method picker or email field, and PingOne returned the user to the app. The same run with `PINGONE_LOOKUP_ENROL=email,sms` and a mobile number on the PingOne user enrolled both, the hosted page offered the two methods, and the sign-in completed with the SMS code. A returning user signed in with no PingOne call. Run against the real PingOne API with a locally signed request, a username PingOne does not have, a wrong worker secret, an unverified email with `PINGONE_LOOKUP_REQUIRE_VERIFIED_EMAIL=true`, and SMS-only for a user with no mobile number each ended in a signed error with nothing enrolled.
+
+This runs only on the SAML path, where PingOne has signed the request that names the user. The contact is trusted because PingOne holds it; the user still has to enter a code sent to it before PingOne gets a success response.
+
 ### One condition on the guarantee
 
 The signature proves that PingOne sent this user. It proves the user passed the password step only if the provider is used as a step after Login. PingOne's documentation says a `login_hint` on the authorize request is copied into the SAML request's subject when a provider is reached from the sign-on page, and we have not tested that case. So do not also offer this provider as a button on the login step or through identifier-first discovery.
@@ -289,6 +311,10 @@ The assertion carries the user as `NameID`, the request ID as `InResponseTo`, th
 | `SAML_SP_ENTITY_ID`, `SAML_SP_ACS_URL` | PingOne's entity ID and ACS endpoint, from the External IdP |
 | `SAML_SP_SIGNING_CERT_PATH` | Certificate PingOne signs requests with. `SAML_SP_SIGNING_CERT` takes the PEM inline. |
 | `SAML_LOG_REQUESTS` | `true` logs each `AuthnRequest` and response. For development: the log names the user. |
+| `PINGONE_LOOKUP_CLIENT_ID`, `PINGONE_LOOKUP_CLIENT_SECRET` | Optional. PingOne worker application that can read users. Setting both turns on first-time enrolment from PingOne on the SAML path. |
+| `PINGONE_LOOKUP_ENVIRONMENT_ID` | Environment that holds the users. Defaults to `PINGONE_ENVIRONMENT_ID`. |
+| `PINGONE_LOOKUP_ENROL` | `email` (default), `sms` or `email,sms` |
+| `PINGONE_LOOKUP_REQUIRE_VERIFIED_EMAIL` | `true` enrols an email only if PingOne has verified it. Default `false`. |
 | `TRUST_PROXY` | Set to `1` behind a tunnel or load balancer |
 | `DAVINCI_ENVIRONMENT_ID`, `DAVINCI_API_KEY`, `DAVINCI_POLICY_ID` | DaVinci application the demo app signs in through. The demo app uses the widget when all three are set. |
 | `DAVINCI_FLOW_ID` | Optional. Only accept signed responses from this flow. |
@@ -306,7 +332,7 @@ npm run test:saml
 
 `test:e2e` starts the server against a mock Authsignal API and runs the whole code flow, including the rejection cases: wrong client, unregistered redirect URI, bad PKCE verifier, replayed code, replayed callback, and a flow that finishes without a verification step.
 
-`test:saml` does the same for the SAML path with throwaway keys. It covers both bindings and the rejection cases: unsigned request, wrong key, user or RelayState changed after signing, SHA-1, no user, wrong issuer, wrong destination, wrong response address, stale request, replayed request, a DTD, signature wrapping, a failed challenge, a challenge completed by another user, and a callback from another browser.
+`test:saml` does the same for the SAML path with throwaway keys. It covers both bindings and the rejection cases: unsigned request, wrong key, user or RelayState changed after signing, SHA-1, no user, wrong issuer, wrong destination, wrong response address, stale request, replayed request, a DTD, signature wrapping, a failed challenge, a challenge completed by another user, and a callback from another browser. A second server instance with the PingOne lookup switched on runs against a stand-in users API: a first-time user is enrolled before the flow starts, a returning user causes no PingOne call, and a missing or disabled user, an unusable contact, a PingOne outage and a forged request all end without an enrolment.
 
 To exercise the DaVinci wiring without a tenant, an authenticator or a one-time code, run the stand-in Authsignal, which approves every challenge, and point the server at it. Never do this on a deployed server.
 

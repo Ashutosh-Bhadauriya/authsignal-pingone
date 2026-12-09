@@ -15,6 +15,11 @@ import xpath from "xpath";
 const MOCK_PORT = 4631;
 const APP_PORT = 4630;
 const BASE = `http://localhost:${APP_PORT}`;
+// A second instance with the PingOne directory lookup switched on.
+const LOOKUP_APP_PORT = 4632;
+const LOOKUP_BASE = `http://localhost:${LOOKUP_APP_PORT}`;
+const LOOKUP_ENV = "11111111-2222-4333-8444-555555555555";
+const LOOKUP_CLIENT = { id: "worker-app", secret: "worker-secret" };
 const SP_ENTITY_ID = "https://auth.pingone.com/test-sp";
 const ACS_URL = "https://auth.pingone.com/test-env/saml20/sp/acs";
 const ACTION = "pingone-mfa";
@@ -46,18 +51,50 @@ const attacker = keyPair("attacker");
 const flows = new Map(); // challengeToken -> { userId, outcome, used }
 let lastStart;
 let starts = 0;
+// Stand-ins for the PingOne users API and Authsignal's authenticators.
+const directory = new Map(); // username -> PingOne user
+const authenticators = new Map(); // userId -> [{ verificationMethod, email?, phoneNumber? }]
+const calls = []; // "token" | "lookup" | "enrol" | "start", in the order they arrived
+let tokenRequests = 0;
+let directoryDown = false;
+const workerBasic = `Basic ${Buffer.from(`${LOOKUP_CLIENT.id}:${LOOKUP_CLIENT.secret}`).toString("base64")}`;
 const mock = http.createServer((req, res) => {
   let raw = "";
   req.on("data", (c) => (raw += c));
   req.on("end", () => {
-    const body = raw ? JSON.parse(raw) : {};
+    const body = raw && req.headers["content-type"]?.includes("json") ? JSON.parse(raw) : {};
     const send = (status, json) => {
       res.writeHead(status, { "Content-Type": "application/json" });
       res.end(JSON.stringify(json));
     };
+    const url = new URL(req.url, `http://localhost:${MOCK_PORT}`);
+
+    if (url.pathname === `/pingone-auth/${LOOKUP_ENV}/as/token`) {
+      if (req.headers.authorization !== workerBasic || raw !== "grant_type=client_credentials") return send(401, {});
+      tokenRequests += 1;
+      calls.push("token");
+      return send(200, { access_token: "worker-token", token_type: "Bearer", expires_in: 3600 });
+    }
+    if (url.pathname === `/pingone-api/environments/${LOOKUP_ENV}/users`) {
+      if (req.headers.authorization !== "Bearer worker-token") return send(401, {});
+      calls.push("lookup");
+      if (directoryDown) return send(500, {});
+      const username = /^username eq "(.*)"$/.exec(url.searchParams.get("filter") ?? "")?.[1];
+      const user = directory.get(username);
+      return send(200, user ? { _embedded: { users: [{ username, ...user }] }, size: 1 } : { _embedded: { users: [] }, size: 0 });
+    }
+    const authenticatorsPath = /^\/v1\/users\/([^/]+)\/authenticators$/.exec(url.pathname);
+    if (authenticatorsPath) {
+      const userId = decodeURIComponent(authenticatorsPath[1]);
+      if (req.method === "GET") return send(200, authenticators.get(userId) ?? []);
+      calls.push("enrol");
+      authenticators.set(userId, [...(authenticators.get(userId) ?? []), body]);
+      return send(200, { authenticator: { userAuthenticatorId: "a1", ...body } });
+    }
     if (req.url === "/v1/flows") {
       lastStart = body;
       starts += 1;
+      calls.push("start");
       const token = randomBytes(16).toString("hex");
       flows.set(token, { userId: body.user.userId, outcome: "pending" });
       return send(200, {
@@ -91,38 +128,52 @@ const mock = http.createServer((req, res) => {
 await new Promise((r) => mock.listen(MOCK_PORT, r));
 
 // ─── App under test ──────────────────────────────────────────────────────────
-const app = spawn("npx", ["tsx", "src/server.ts"], {
-  env: {
-    PATH: process.env.PATH,
-    HOME: process.env.HOME,
-    DOTENV_CONFIG_PATH: "/dev/null",
-    PORT: String(APP_PORT),
-    APP_BASE_URL: BASE,
-    SESSION_SECRET: randomBytes(32).toString("hex"),
-    SESSION_COOKIE_SECURE: "false",
-    AUTHSIGNAL_SECRET: "test-secret",
-    AUTHSIGNAL_TENANT_ID: "test-tenant",
-    AUTHSIGNAL_API_URL: `http://localhost:${MOCK_PORT}/v1`,
-    AUTHSIGNAL_FLOW_ACTION_CODE: ACTION,
-    PINGONE_ENVIRONMENT_ID: "test-env",
-    PINGONE_CLIENT_ID: "unused",
-    PINGONE_CLIENT_SECRET: "unused",
-    SAML_IDP_CERT_PATH: idp.cert,
-    SAML_IDP_PRIVATE_KEY_PATH: idp.key,
-    SAML_SP_ENTITY_ID: SP_ENTITY_ID,
-    SAML_SP_ACS_URL: ACS_URL,
-    SAML_SP_SIGNING_CERT_PATH: sp.cert,
-  },
-  stdio: ["ignore", "pipe", "pipe"],
-});
+function startApp(port, extraEnv = {}) {
+  const child = spawn("npx", ["tsx", "src/server.ts"], {
+    env: {
+      PATH: process.env.PATH,
+      HOME: process.env.HOME,
+      DOTENV_CONFIG_PATH: "/dev/null",
+      PORT: String(port),
+      APP_BASE_URL: `http://localhost:${port}`,
+      SESSION_SECRET: randomBytes(32).toString("hex"),
+      SESSION_COOKIE_SECURE: "false",
+      AUTHSIGNAL_SECRET: "test-secret",
+      AUTHSIGNAL_TENANT_ID: "test-tenant",
+      AUTHSIGNAL_API_URL: `http://localhost:${MOCK_PORT}/v1`,
+      AUTHSIGNAL_FLOW_ACTION_CODE: ACTION,
+      PINGONE_ENVIRONMENT_ID: "test-env",
+      PINGONE_CLIENT_ID: "unused",
+      PINGONE_CLIENT_SECRET: "unused",
+      SAML_IDP_CERT_PATH: idp.cert,
+      SAML_IDP_PRIVATE_KEY_PATH: idp.key,
+      SAML_SP_ENTITY_ID: SP_ENTITY_ID,
+      SAML_SP_ACS_URL: ACS_URL,
+      SAML_SP_SIGNING_CERT_PATH: sp.cert,
+      ...extraEnv,
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  child.stdout.on("data", (d) => (appLog += d));
+  child.stderr.on("data", (d) => (appLog += d));
+  return child;
+}
 let appLog = "";
-app.stdout.on("data", (d) => (appLog += d));
-app.stderr.on("data", (d) => (appLog += d));
+const app = startApp(APP_PORT);
+const lookupApp = startApp(LOOKUP_APP_PORT, {
+  PINGONE_LOOKUP_CLIENT_ID: LOOKUP_CLIENT.id,
+  PINGONE_LOOKUP_CLIENT_SECRET: LOOKUP_CLIENT.secret,
+  PINGONE_LOOKUP_ENVIRONMENT_ID: LOOKUP_ENV,
+  PINGONE_LOOKUP_AUTH_URL: `http://localhost:${MOCK_PORT}/pingone-auth`,
+  PINGONE_LOOKUP_API_URL: `http://localhost:${MOCK_PORT}/pingone-api`,
+  PINGONE_LOOKUP_ENROL: "email,sms",
+  PINGONE_LOOKUP_REQUIRE_VERIFIED_EMAIL: "true",
+});
 
-async function waitForApp() {
+async function waitForApp(base = BASE) {
   for (let i = 0; i < 60; i++) {
     try {
-      if ((await fetch(`${BASE}/health`)).ok) return;
+      if ((await fetch(`${base}/health`)).ok) return;
     } catch {}
     await new Promise((r) => setTimeout(r, 250));
   }
@@ -148,7 +199,7 @@ function authnRequest({
 }
 
 /** HTTP-Redirect binding: deflate, base64, then sign the encoded query string. */
-function redirectUrl(xml, { key = sp.keyPem, relayState = "relay-123", sign = true, sigAlg = RSA_SHA256 } = {}) {
+function redirectUrl(xml, { key = sp.keyPem, relayState = "relay-123", sign = true, sigAlg = RSA_SHA256, base = BASE } = {}) {
   let query = `SAMLRequest=${encodeURIComponent(deflateRawSync(Buffer.from(xml)).toString("base64"))}`;
   if (relayState !== undefined) query += `&RelayState=${encodeURIComponent(relayState)}`;
   if (sign) {
@@ -156,7 +207,7 @@ function redirectUrl(xml, { key = sp.keyPem, relayState = "relay-123", sign = tr
     const signature = createSign("RSA-SHA256").update(query).sign(key, "base64");
     query += `&Signature=${encodeURIComponent(signature)}`;
   }
-  return `${BASE}/saml/sso?${query}`;
+  return `${base}/saml/sso?${query}`;
 }
 
 /** HTTP-POST binding: the signature sits inside the XML. */
@@ -241,6 +292,7 @@ async function test(name, fn) {
 // ─── Tests ───────────────────────────────────────────────────────────────────
 try {
   await waitForApp();
+  await waitForApp(LOOKUP_BASE);
 
   await test("metadata advertises the SSO endpoint and our certificate", async () => {
     const res = await fetch(`${BASE}/saml/metadata`);
@@ -426,9 +478,96 @@ try {
     assert.equal(again.status, 400);
   });
 
+  // ─── First-time enrolment from the PingOne directory ───────────────────────
+  /** Sends a signed request for this user to the instance with the lookup on. */
+  const lookupSignIn = (subject, options = {}) => {
+    calls.length = 0;
+    const request = authnRequest({ subject, destination: `${LOOKUP_BASE}/saml/sso` });
+    return get(redirectUrl(request.xml, { base: LOOKUP_BASE, ...options }));
+  };
+  const errorStatus = async (res) => {
+    assert.equal(res.status, 200);
+    const response = verifySigned(readForm(await res.text()).xml, "/samlp:Response");
+    assert.equal(select("count(//saml:Assertion)", response), 0);
+    return select("string(/samlp:Response/samlp:Status/samlp:StatusCode/@Value)", response);
+  };
+
+  await test("a first-time user is enrolled with the PingOne email and mobile before the flow starts", async () => {
+    directory.set("new@example.com", { email: "New.User@Example.com", emailVerified: true, mobilePhone: "+1.415 555-0100" });
+    const res = await lookupSignIn("new@example.com");
+    assert.equal(res.status, 302, await res.text());
+    assert.deepEqual(calls, ["token", "lookup", "enrol", "enrol", "start"]);
+    assert.deepEqual(authenticators.get("new@example.com"), [
+      { verificationMethod: "EMAIL_OTP", email: "new.user@example.com" },
+      { verificationMethod: "SMS", phoneNumber: "+14155550100" },
+    ]);
+    assert.equal(lastStart.user.userId, "new@example.com");
+    // The flow is started for the user only; no contact is passed to it.
+    assert.deepEqual(Object.keys(lastStart.user), ["userId"]);
+  });
+
+  await test("a returning user goes straight to the flow without a PingOne call", async () => {
+    const res = await lookupSignIn("new@example.com");
+    assert.equal(res.status, 302);
+    assert.deepEqual(calls, ["start"]);
+    assert.equal(authenticators.get("new@example.com").length, 2);
+  });
+
+  await test("an email PingOne has not verified is not enrolled, the mobile still is", async () => {
+    directory.set("phone-only@example.com", { email: "phone-only@example.com", mobilePhone: "+6421555010" });
+    const res = await lookupSignIn("phone-only@example.com");
+    assert.equal(res.status, 302);
+    assert.deepEqual(authenticators.get("phone-only@example.com"), [{ verificationMethod: "SMS", phoneNumber: "+6421555010" }]);
+    assert.equal(tokenRequests, 1, "the worker token is reused");
+  });
+
+  await test("a user with nothing usable in PingOne gets a signed error and no flow", async () => {
+    directory.set("bare@example.com", { email: "bare@example.com", emailVerified: false, mobilePhone: "call reception" });
+    const before = starts;
+    assert.equal(await errorStatus(await lookupSignIn("bare@example.com")), "urn:oasis:names:tc:SAML:2.0:status:Responder");
+    assert.equal(starts, before);
+    assert.equal(authenticators.has("bare@example.com"), false);
+  });
+
+  await test("a user PingOne does not have, or has disabled, gets a signed error and no flow", async () => {
+    directory.set("disabled@example.com", { email: "disabled@example.com", emailVerified: true, enabled: false });
+    const before = starts;
+    for (const subject of ["ghost@example.com", "disabled@example.com"]) {
+      await errorStatus(await lookupSignIn(subject));
+      assert.equal(authenticators.has(subject), false);
+    }
+    assert.equal(starts, before);
+  });
+
+  await test("a first-time user is stopped when PingOne cannot be reached", async () => {
+    directory.set("later@example.com", { email: "later@example.com", emailVerified: true });
+    directoryDown = true;
+    const before = starts;
+    try {
+      await errorStatus(await lookupSignIn("later@example.com"));
+    } finally {
+      directoryDown = false;
+    }
+    assert.equal(starts, before);
+    assert.equal(authenticators.has("later@example.com"), false);
+    // Returning users are unaffected, and the same user gets in once PingOne is back.
+    assert.equal((await lookupSignIn("later@example.com")).status, 302);
+  });
+
+  await test("an unsigned or forged request never reaches PingOne or enrols anything", async () => {
+    directory.set("victim@example.com", { email: "victim@example.com", emailVerified: true });
+    for (const options of [{ sign: false }, { key: attacker.keyPem }]) {
+      const res = await lookupSignIn("victim@example.com", options);
+      assert.equal(res.status, 400);
+      assert.deepEqual(calls, []);
+    }
+    assert.equal(authenticators.has("victim@example.com"), false);
+  });
+
   console.log(`\n${passed} passed${process.exitCode ? ", some failed" : ""}`);
 } finally {
   app.kill();
+  lookupApp.kill();
   mock.close();
   rmSync(dir, { recursive: true, force: true });
 }

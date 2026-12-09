@@ -202,6 +202,52 @@ function getSamlConfig(baseUrl: string) {
   };
 }
 
+// ─── PingOne directory lookup (enrol the contact PingOne holds, before the flow) ──
+
+type DirectoryEnrolMethod = "EMAIL_OTP" | "SMS";
+
+function parseEnrolMethods(value: string): DirectoryEnrolMethod[] {
+  const names: Record<string, DirectoryEnrolMethod> = { email: "EMAIL_OTP", sms: "SMS" };
+  const methods = value
+    .split(",")
+    .map((entry) => entry.trim().toLowerCase())
+    .filter(Boolean)
+    .map((entry) => {
+      const method = names[entry];
+      if (!method) throw new Error(`Invalid PINGONE_LOOKUP_ENROL entry: ${entry}. Use email, sms or both`);
+      return method;
+    });
+  if (methods.length === 0) throw new Error("PINGONE_LOOKUP_ENROL must name at least one of: email, sms");
+  return [...new Set(methods)];
+}
+
+function getDirectoryLookupConfig(urls: { authBaseUrl: string; apiBaseUrl: string }) {
+  // A PingOne worker application (client credentials) that can read users.
+  const clientId = process.env["PINGONE_LOOKUP_CLIENT_ID"];
+  const clientSecret = process.env["PINGONE_LOOKUP_CLIENT_SECRET"];
+  const environmentId = process.env["PINGONE_LOOKUP_ENVIRONMENT_ID"] || process.env["PINGONE_ENVIRONMENT_ID"];
+  const enabled = Boolean(clientId && clientSecret);
+
+  // The environment ID becomes a URL path segment, so only accept the shape PingOne issues.
+  if (enabled && !/^[a-f0-9-]{36}$/i.test(environmentId ?? "")) {
+    throw new Error("PINGONE_LOOKUP_ENVIRONMENT_ID (or PINGONE_ENVIRONMENT_ID) must be a PingOne environment ID");
+  }
+
+  return {
+    enabled,
+    clientId,
+    clientSecret,
+    environmentId,
+    // Tests point these at a stand-in; otherwise they follow PINGONE_REGION.
+    authBaseUrl: optional("PINGONE_LOOKUP_AUTH_URL", urls.authBaseUrl).replace(/\/$/, ""),
+    apiBaseUrl: optional("PINGONE_LOOKUP_API_URL", urls.apiBaseUrl).replace(/\/$/, ""),
+    // Which of the user's directory contacts to enrol: email, sms or both.
+    methods: parseEnrolMethods(optional("PINGONE_LOOKUP_ENROL", "email")),
+    // Only enrol an email PingOne itself has verified (`emailVerified: true`).
+    requireVerifiedEmail: parseBoolean("PINGONE_LOOKUP_REQUIRE_VERIFIED_EMAIL", false),
+  };
+}
+
 // ─── DaVinci application (demo app embeds the DaVinci widget) ──────────────
 
 function getDavinciConfig(authBaseUrl: string) {
@@ -269,6 +315,9 @@ export const config = {
     authBaseUrl: pingoneUrls.authBaseUrl,
     apiBaseUrl: pingoneUrls.apiBaseUrl,
   },
+
+  // ─── PingOne directory lookup ───────────────────────────────────────────
+  directoryLookup: getDirectoryLookupConfig(pingoneUrls),
 
   // ─── DaVinci ────────────────────────────────────────────────────────────
   davinci: getDavinciConfig(pingoneUrls.authBaseUrl),
